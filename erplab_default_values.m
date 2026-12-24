@@ -1,5 +1,5 @@
-erplabver = '13.10';                  % current erplab version
-erplabrel = '29-April-2026';             % DOB
+erplabver = '13.11';                  % current erplab version
+erplabrel = '24-December-2026';             % DOB
 erplabdeveloper = 'Winsler,Zhang,Garrett,Simmons';
 %ColorB = [170 180 195]/255;          % old background color (until version 3)
 %ColorB = [0.9216 0.8353 0.6078];     % background color for version 4

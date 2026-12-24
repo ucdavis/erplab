@@ -6,10 +6,10 @@ Click the Wiki icon at the top of the page for documentation, tutorials, and FAQ
 </p>
 To ask questions, subscribe to the ERPLAB email list (https://erpinfo.org/erplab-email-list). Bug reports can be submitted via GitHub or by sending an email to erplab-bugreports@ucdavis.edu.
 
-## ERPLAB v13.10
+## ERPLAB v13.11
 
 <p align="center" >
-  <a href="https://github.com/ucdavis/erplab/releases/download/13.10/erplab13.10.zip"><img src="https://github.com/ucdavis/erplab/blob/master/images/erplab-and-studio-logo.png">
+  <a href="https://github.com/ucdavis/erplab/releases/download/13.11/erplab13.11.zip"><img src="https://github.com/ucdavis/erplab/blob/master/images/erplab-and-studio-logo.png">
 <br/>
 
   <img src="https://cloud.githubusercontent.com/assets/5808953/8663301/1ff9a26a-297e-11e5-9e15-a7085569058f.png" width=300px >
@@ -24,6 +24,15 @@ This download contains both [ERPLAB Studio](https://github.com/ucdavis/erplab/wi
 [Click here](https://github.com/ucdavis/erplab/wiki/Compatability-and-Required-Toolboxes) for information about required Matlab toolboxes and compatibility with different versions of Matlab, EEGLAB, Windows, MacOS, and Linux.
 
 We encourage most users to use this latest major version.
+
+### ERPLAB v13.11 Release Notes (Hotfix)
+
+**This is an important bug fix for bin assignment. We strongly recommend that anyone using v12.20, v13.00, or v13.10 update to this version.**
+
+In v12.20, v13.00, and v13.10, in some cases BINLISTER could assign incorrect trials to bins which have:
+- "Not" conditions without a time window, before or after the time-locking event
+- Two or more items on the same side of the time-locking event, at least one of which has a time window.
+
 
 ### ERPLAB v13.10 Release Notes
 
