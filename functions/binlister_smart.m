@@ -1,28 +1,17 @@
 %  binlister_smart
 %
-%  Unified, smarter binlister engine that replaces neobinlister2
-%  and neobinlister2_fast with a single function.
+%  Assigns events to bins from a bin descriptor file (BDF).
 %
-%  The function detects the complexity of the bin descriptor file (BDF) at
-%  startup and selects the appropriate processing path:
+%  Uses the same matching logic as neobinlister2 for every BDF. The speed
+%  comes only from steps that cannot change the result:
+%    - events that cannot be a time-locking (home) event are not visited
+%    - event codes, times and enable values are extracted once, up front
 %
-%  FAST PATH  (more simple cases):
-%    - Pre-filters event list to home (time-locking) codes only
-%    - Uses vectorized time-window matching (checkBINfnc)
-%    - many times faster than the slow path
-%    - Used when BDF has no RT specs, no flag conditions, no flag writing,
-%      and no forbidden codes within timed sequences
+%  Matching rules must stay identical to neobinlister2. Check any change
+%  with validateMode (see below).
 %
-%  SLOW PATH  (full-featured fallback):
-%    - Used when BDF requires RT measurement, flag testing/writing, or
-%      forbidden-code detection inside timed windows
-%    - Still applies the home-code pre-filter
-%      and pre-extracts event arrays vectorially to reduce struct overhead
-%    - Should have identical output to neobinlister2 in all cases
-%%
 %  Author: Kurt Winsler
 %  Based on neobinlister2 (Javier Lopez-Calderon & Steven Luck, 2009)
-%  and neobinlister2_fast (Christoph Huber-Huber, 2018)
 %
 %b8d3721ed219e65100184c6b95db209bb8d3721ed219e65100184c6b95db209b
 %
@@ -196,63 +185,34 @@ for iInit = 1:nitem
 end
 
 %
-% Pre-extract event arrays for fast vectorised access (helps both paths)
+% Pre-extract event arrays for fast vectorised access
 %
 itemEnable = [EVENTLIST.eventinfo.enable];
 itemCodes  = [EVENTLIST.eventinfo.code];
-itemTimes  = [EVENTLIST.eventinfo.time] * 1000; % convert s -> ms
+itemTimes  = [EVENTLIST.eventinfo.time]; % seconds
 
-%
-% Apply forbidden / ignore enable flags back to EVENTLIST
-% (neobinlister2 does this in the else-branches of its main loop;
-%  we do it upfront so the main loop only processes eligible events)
-%
-cd1array = itemEnable ~= -1 & ~ismember_bc2(itemCodes, forbiddenCodeArray);
-cd2array = itemEnable ~= 0  & ~ismember_bc2(itemCodes, ignoreCodeArray);
-
-forbiddenItems = find(~cd1array);
-ignoredItems   = find( cd1array & ~cd2array);
-for ii = forbiddenItems
-        EVENTLIST.eventinfo(ii).enable = -1;
+if numel(itemEnable) ~= nitem || numel(itemCodes) ~= nitem || numel(itemTimes) ~= nitem
+        error('ERPLAB says: every EVENTLIST item needs one code, one time and one enable value.')
 end
-for ii = ignoredItems
-        EVENTLIST.eventinfo(ii).enable = 0;
-end
-% Refresh after modifications
-itemEnable = [EVENTLIST.eventinfo.enable];
+lastTime = max(itemTimes);
 
 %
-% Detect which path is needed, based on BDF content
+% Forbidden (-1) and ignored (0) items
 %
+cd1array = itemEnable ~= -1 & ~ismember(itemCodes, forbiddenCodeArray);
+cd2array = itemEnable ~= 0  & ~ismember(itemCodes, ignoreCodeArray);
+
+newEnable = itemEnable;
+newEnable(~cd1array)            = -1;
+newEnable(cd1array & ~cd2array) = 0;
+changedItems = find(newEnable ~= itemEnable);
+nextChanged  = 1;
+
 hasRT = isfield(BIN, 'rtname') && any(~cellfun(@isempty, {BIN.rtname}));
-
-hasFlagConds = false;
-hasFlagWrite = false;
-hasTimedSeqs = false;
-for jB = 1:nbin
-        for les = {'prehome', 'posthome', 'athome'}
-                seq = BIN(jB).(les{1});
-                if isempty(seq), continue; end
-                for kS = 1:length(seq)
-                        if any(seq(kS).flagmask  ~= 0), hasFlagConds = true; end
-                        if any(seq(kS).writemask ~= 0), hasFlagWrite = true; end
-                        if any(seq(kS).timecode  ~= -1), hasTimedSeqs = true; end
-                end
-        end
-end
-% Forbidden codes inside timed windows need the slow path's timetest2 logic
-hasForbiddenInTime = ~isempty(forbiddenCodeArray) && hasTimedSeqs;
-
-% Ignore codes have complex "transparent pass-through" semantics: an ignored
-% event advances the sequencer step without matching, which cannot be
-% replicated in checkBINfnc's vectorized approach.
-hasIgnoreCodes = ~isempty(ignoreCodeArray);
-
-useFastPath = ~hasRT && ~hasFlagConds && ~hasFlagWrite && ~hasForbiddenInTime && ~hasIgnoreCodes;
 
 %
 % Pre-compute the set of home event codes across all bins
-% (used to restrict the outer loop to only relevant events in both paths)
+% (used to restrict the outer loop to only relevant events)
 % athome.eventcode may be a vector (multiple codes in one {}), so we
 % concatenate across bins rather than using arrayfun.
 %
@@ -276,327 +236,281 @@ end
 fprintf('\n');
 fprintf([repmat('*', 1, 45) '\n']);
 fprintf('**\n');
-if useFastPath
-        fprintf('** Binlister progress (fast path)......\n');
-else
-        if hasRT
-                fprintf('** Binlister progress (RT mode - standard path)......\n');
-        elseif hasIgnoreCodes
-                fprintf('** Binlister progress (ignore codes - standard path)......\n');
-        else
-                fprintf('** Binlister progress (flag/forbidden mode - standard path)......\n');
-        end
-end
+fprintf('** Binlister progress......\n');
 ppaux = 1;
 tStart = tic;
 
-% =========================================================================
-%  FAST PATH
-% =========================================================================
-if useFastPath
+for iLogitem = homeItemIdx
 
-        for iLogitem = homeItemIdx
-
-                % Progress
-                pp = round((iLogitem / nitem) * 100);
-                if pp >= 0 && mod(pp, 5) == 0 && ppaux ~= pp
-                        numze = ceil(log10(pp + 1)) - 1;
-                        nstepback = 3 + numze;
-                        fprintf([repmat('\b', 1, nstepback) '%d%%\n'], pp);
-                        ppaux = pp;
-                end
-
-                belongsToBins = [];
-                for jBin = 1:nbin
-                        if checkBINfnc(iLogitem, itemCodes, itemTimes, BIN(jBin), itemEnable)
-                                belongsToBins(end+1) = jBin; %#ok<AGROW>
-                                binOfBins(jBin) = binOfBins(jBin) + 1;
-                        end
-                end
-
-                if isempty(belongsToBins)
-                        EVENTLIST.eventinfo(iLogitem).bini     = -1;
-                        EVENTLIST.eventinfo(iLogitem).binlabel = '""';
-                else
-                        EVENTLIST.eventinfo(iLogitem).bini = belongsToBins;
-                        auxname = num2str(belongsToBins);
-                        bname   = regexprep(auxname, '\s+', ',', 'ignorecase');
-                        if strcmp(EVENTLIST.eventinfo(iLogitem).codelabel, '""')
-                                binName = ['B' bname '(' num2str(EVENTLIST.eventinfo(iLogitem).code) ')'];
-                        else
-                                binName = ['B' bname '(' EVENTLIST.eventinfo(iLogitem).codelabel ')'];
-                        end
-                        EVENTLIST.eventinfo(iLogitem).binlabel = binName;
-                end
-
+        % Progress
+        pp = round((iLogitem / nitem) * 100);
+        if pp >= 0 && mod(pp, 5) == 0 && ppaux ~= pp
+                numze = ceil(log10(pp + 1)) - 1;
+                nstepback = 3 + numze;
+                fprintf([repmat('\b', 1, nstepback) '%d%%\n'], pp);
+                ppaux = pp;
         end
 
-% =========================================================================
-%  SLOW PATH  (RT / flags / forbidden-in-time)
-% =========================================================================
-else
+        % Enable values are updated only for items before the current one, because
+        % timetest2 reads them (same order of updates as neobinlister2)
+        while nextChanged <= numel(changedItems) && changedItems(nextChanged) < iLogitem
+                EVENTLIST.eventinfo(changedItems(nextChanged)).enable = newEnable(changedItems(nextChanged));
+                nextChanged = nextChanged + 1;
+        end
 
-        for iLogitem = homeItemIdx
+        % cond3: not a boundary event (-99)
+        if itemCodes(iLogitem) == -99, continue; end
 
-                % Progress
-                pp = round((iLogitem / nitem) * 100);
-                if pp >= 0 && mod(pp, 5) == 0 && ppaux ~= pp
-                        numze = ceil(log10(pp + 1)) - 1;
-                        nstepback = 3 + numze;
-                        fprintf([repmat('\b', 1, nstepback) '%d%%\n'], pp);
-                        ppaux = pp;
+        binrow = [];
+
+        for jBin = 1:nbin
+                writeflag = []; writeindx = [];
+
+                % Basic feasibility checks
+                cond1 = iLogitem > length(BIN(jBin).prehome);
+                cond2 = (nitem - iLogitem) >= length(BIN(jBin).posthome);
+                if ~(cond1 && cond2), continue; end
+
+                % ----- HOME detection -----
+                isallcode  = ~isempty(find(BIN(jBin).athome(1).eventcode == -7,  1));
+                isnonecode = ~isempty(find(BIN(jBin).athome(1).eventcode == -13, 1));
+
+                if isallcode
+                        ishomedetected    = 0;
+                        ishomeFlagdetected = 1;
+                        binOfBins(1, jBin) = binOfBins(1, jBin) + 1;
+                elseif isnonecode
+                        ishomedetected    = 0;
+                        ishomeFlagdetected = 0;
+                else
+                        nDesiredCodes   = nnz(BIN(jBin).athome(1).eventsign);
+                        ishomedetected  = ~isempty(find(BIN(jBin).athome(1).eventcode == itemCodes(iLogitem), 1));
+                        if nDesiredCodes == 0
+                                ishomedetected = ~ishomedetected;
+                        end
+                        ishomeFlagdetected = flagTest(BIN, EVENTLIST, 'athome', 1, jBin, iLogitem);
+                        [writeflag, writeindx] = writeTest(BIN, EVENTLIST, 'athome', 1, jBin, iLogitem, writeflag, writeindx);
                 end
 
-                % cond3: not a boundary event (-99)
-                if itemCodes(iLogitem) == -99, continue; end
+                if ishomedetected && ishomeFlagdetected
+                        isdetectedLES = 1;
+                        traffic(1) = -1;
+                        traffic(2) =  1;
+                else
+                        isdetectedLES = 0;
+                end
 
-                binrow = [];
+                les    = {'prehome', 'posthome'};
+                nLes   = 2;
+                kles   = 1;
+                capcodeatles = cell(2, 1);
 
-                for jBin = 1:nbin
-                        writeflag = []; writeindx = [];
+                while (kles <= nLes) && isdetectedLES
 
-                        % Basic feasibility checks
-                        cond1 = iLogitem > length(BIN(jBin).prehome);
-                        cond2 = (nitem - iLogitem) >= length(BIN(jBin).posthome);
-                        if ~(cond1 && cond2), continue; end
+                        offsetLogitem = 1;
+                        nSequencer    = length(BIN(jBin).(les{kles}));
 
-                        % ----- HOME detection -----
-                        isallcode  = ~isempty(find(BIN(jBin).athome(1).eventcode == -7,  1));
-                        isnonecode = ~isempty(find(BIN(jBin).athome(1).eventcode == -13, 1));
-
-                        if isallcode
-                                ishomedetected    = 1;
-                                ishomeFlagdetected = 1;
-                                binOfBins(1, jBin) = binOfBins(1, jBin) + 1;
-                        elseif isnonecode
-                                ishomedetected    = 0;
-                                ishomeFlagdetected = 0;
+                        if kles == 1
+                                previous_t2 = lastTime;
                         else
-                                nDesiredCodes   = nnz(BIN(jBin).athome(1).eventsign);
-                                ishomedetected  = ~isempty(find(BIN(jBin).athome(1).eventcode == itemCodes(iLogitem), 1));
-                                if nDesiredCodes == 0
-                                        ishomedetected = ~ishomedetected;
-                                end
-                                ishomeFlagdetected = flagTest(BIN, EVENTLIST, 'athome', 1, jBin, iLogitem);
-                                [writeflag, writeindx] = writeTest(BIN, EVENTLIST, 'athome', 1, jBin, iLogitem, writeflag, writeindx);
+                                previous_t2 = 0;
                         end
 
-                        if ishomedetected && ishomeFlagdetected
-                                isdetectedLES = 1;
-                                traffic(1) = -1;
-                                traffic(2) =  1;
-                        else
-                                isdetectedLES = 0;
-                        end
+                        kSeq            = 1;
+                        islastsequencer = 0;
 
-                        les    = {'prehome', 'posthome'};
-                        nLes   = 2;
-                        kles   = 1;
-                        capcodeatles = cell(2, 1);
+                        while (kSeq <= nSequencer) && isdetectedLES
 
-                        while (kles <= nLes) && isdetectedLES
+                                targetLogPointer = iLogitem + traffic(kles) * offsetLogitem;
 
-                                offsetLogitem = 1;
-                                nSequencer    = length(BIN(jBin).(les{kles}));
-
-                                if kles == 1
-                                        previous_t2 = max([EVENTLIST.eventinfo.time]);
-                                else
-                                        previous_t2 = 0;
+                                if targetLogPointer > nitem
+                                        isdetectedLES = 0;
+                                        break
                                 end
 
-                                kSeq            = 1;
-                                islastsequencer = 0;
+                                targetLogCode = itemCodes(targetLogPointer);
+                                isignoredc    = any(ignoreCodeArray == targetLogCode);
+                                isforbiddenc  = any(forbiddenCodeArray == targetLogCode);
 
-                                while (kSeq <= nSequencer) && isdetectedLES
+                                if isforbiddenc
+                                        isdetectedLES = 0;
+                                        break
+                                end
 
-                                        targetLogPointer = iLogitem + traffic(kles) * offsetLogitem;
+                                if itemEnable(targetLogPointer) ~= -1 && ~isignoredc
 
-                                        if targetLogPointer > nitem
-                                                isdetectedLES = 0;
-                                                break
+                                        if kles == 1
+                                                mSeq = nSequencer - kSeq + 1;
+                                        else
+                                                mSeq = kSeq;
                                         end
 
-                                        targetLogCode = itemCodes(targetLogPointer);
-                                        isignoredc    = ismember(targetLogCode, ignoreCodeArray);
-                                        isforbiddenc  = ismember(targetLogCode, forbiddenCodeArray);
+                                        nDesiredCodes        = nnz(BIN(jBin).(les{kles})(mSeq).eventsign);
+                                        targetEventCodeArray = BIN(jBin).(les{kles})(mSeq).eventcode;
+                                        rc = find(targetEventCodeArray == targetLogCode, 1);
 
-                                        if isforbiddenc
-                                                isdetectedLES = 0;
-                                                break
+                                        if nDesiredCodes > 0
+                                                isnegated    = 0;
+                                                ispqdetected = ~isempty(rc);
+                                        else
+                                                isnegated    = 1;
+                                                ispqdetected = isempty(rc);
+                                                if ispqdetected
+                                                        rc = find(targetEventCodeArray ~= targetLogCode, 1);
+                                                end
                                         end
 
-                                        if itemEnable(targetLogPointer) ~= -1 && ~isignoredc
+                                        rt_tc    = find(BIN(jBin).(les{kles})(mSeq).timecode ~= -1, 1);
+                                        istimed  = ~isempty(rt_tc);
+
+                                        if kSeq == nSequencer
+                                                islastsequencer = 1;
+                                        end
+                                        if ~ispqdetected
+                                                isdetectedLES = 0;
+                                        end
+
+                                        CA =  isdetectedLES &&  istimed && ~isnegated;
+                                        CB = (~isdetectedLES &&  istimed && ~isnegated) ...
+                                          || ( isdetectedLES &&  istimed &&  isnegated) ...
+                                          || (~isdetectedLES &&  istimed &&  isnegated);
+                                        CC = ~isdetectedLES && ~istimed;
+
+                                        if CA
+                                                tempi = BIN(jBin).(les{kles})(mSeq).timecode(rc, 1:2);
+                                                t1 = EVENTLIST.eventinfo(iLogitem).time + traffic(kles) * tempi(1, 2^(2-kles)) / 1000;
+                                                t2 = EVENTLIST.eventinfo(iLogitem).time + traffic(kles) * tempi(1, kles) / 1000;
 
                                                 if kles == 1
-                                                        mSeq = nSequencer - kSeq + 1;
+                                                        if t2 > previous_t2, t2 = previous_t2; end
                                                 else
-                                                        mSeq = kSeq;
+                                                        if t1 < previous_t2, t1 = previous_t2; end
                                                 end
 
-                                                nDesiredCodes        = nnz(BIN(jBin).(les{kles})(mSeq).eventsign);
-                                                targetEventCodeArray = BIN(jBin).(les{kles})(mSeq).eventcode;
-                                                rc = find(targetEventCodeArray == targetLogCode, 1);
-
-                                                if nDesiredCodes > 0
-                                                        isnegated    = 0;
-                                                        ispqdetected = ~isempty(rc);
-                                                else
-                                                        isnegated    = 1;
-                                                        ispqdetected = isempty(rc);
-                                                        if ispqdetected
-                                                                rc = find(targetEventCodeArray ~= targetLogCode, 1);
-                                                        end
-                                                end
-
-                                                rt_tc    = find(BIN(jBin).(les{kles})(mSeq).timecode ~= -1, 1);
-                                                istimed  = ~isempty(rt_tc);
-
-                                                if kSeq == nSequencer
-                                                        islastsequencer = 1;
-                                                end
-                                                if ~ispqdetected
+                                                if t1 > t2
                                                         isdetectedLES = 0;
-                                                end
-
-                                                CA =  isdetectedLES &&  istimed && ~isnegated;
-                                                CB = (~isdetectedLES &&  istimed && ~isnegated) ...
-                                                  || ( isdetectedLES &&  istimed &&  isnegated) ...
-                                                  || (~isdetectedLES &&  istimed &&  isnegated);
-                                                CC = ~isdetectedLES && ~istimed;
-
-                                                if CA
-                                                        tempi = BIN(jBin).(les{kles})(mSeq).timecode(rc, 1:2);
-                                                        t1 = EVENTLIST.eventinfo(iLogitem).time + traffic(kles) * tempi(1, 2^(2-kles)) / 1000;
-                                                        t2 = EVENTLIST.eventinfo(iLogitem).time + traffic(kles) * tempi(1, kles) / 1000;
-
-                                                        if kles == 1
-                                                                if t2 > previous_t2, t2 = previous_t2; end
-                                                        else
-                                                                if t1 < previous_t2, t1 = previous_t2; end
-                                                        end
-
-                                                        if t1 > t2
-                                                                isdetectedLES = 0;
-                                                        else
-                                                                targetLogTime = EVENTLIST.eventinfo(targetLogPointer).time;
-                                                                if targetLogTime >= t1 && targetLogTime <= t2
-                                                                        if targetLogPointer > 1 && targetLogPointer < nitem
-                                                                                previous_t2 = EVENTLIST.eventinfo(targetLogPointer + traffic(kles)).time;
-                                                                        end
-                                                                        [ishomeFlagdetected, ~] = flagTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer);
-                                                                        [writeflag, writeindx]  = writeTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer, writeflag, writeindx);
-                                                                        if ~ishomeFlagdetected
-                                                                                isdetectedLES = 0;
-                                                                        end
-                                                                else
-                                                                        [targetLogPointer, isdetectedLES, writeflag, writeindx, offsetLogitem] = ...
-                                                                                timetest2(EVENTLIST, BIN, les, isnegated, previous_t2, iLogitem, traffic, islastsequencer, ...
-                                                                                writeflag, writeindx, jBin, kles, mSeq, offsetLogitem, forbiddenCodeArray, targetLogPointer, targetEventCodeArray);
+                                                else
+                                                        targetLogTime = EVENTLIST.eventinfo(targetLogPointer).time;
+                                                        if targetLogTime >= t1 && targetLogTime <= t2
+                                                                if targetLogPointer > 1 && targetLogPointer < nitem
+                                                                        previous_t2 = EVENTLIST.eventinfo(targetLogPointer + traffic(kles)).time;
                                                                 end
-                                                        end
-
-                                                elseif CB
-                                                        [targetLogPointer, isdetectedLES, writeflag, writeindx, offsetLogitem] = ...
-                                                                timetest2(EVENTLIST, BIN, les, isnegated, previous_t2, iLogitem, traffic, islastsequencer, ...
-                                                                writeflag, writeindx, jBin, kles, mSeq, offsetLogitem, forbiddenCodeArray, targetLogPointer, targetEventCodeArray);
-
-                                                elseif CC
-                                                        [ishomeFlagdetected, flgx] = flagTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer);
-                                                        [writeflag, writeindx]     = writeTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer, writeflag, writeindx);
-                                                        if ~ishomeFlagdetected && flgx && isnegated
-                                                                isdetectedLES = 1;
-                                                        end
-
-                                                else  % Successful detection, no time spec
-                                                        [ishomeFlagdetected, ~] = flagTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer);
-                                                        [writeflag, writeindx]  = writeTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer, writeflag, writeindx);
-                                                        if isnegated
-                                                                isdetectedLES = 1;
-                                                        else
+                                                                [ishomeFlagdetected, ~] = flagTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer);
+                                                                [writeflag, writeindx]  = writeTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer, writeflag, writeindx);
                                                                 if ~ishomeFlagdetected
                                                                         isdetectedLES = 0;
                                                                 end
-                                                        end
-                                                        if ~islastsequencer && ~isnegated
-                                                                previous_t2 = EVENTLIST.eventinfo(targetLogPointer + traffic(kles)).time;
+                                                        else
+                                                                [targetLogPointer, isdetectedLES, writeflag, writeindx, offsetLogitem] = ...
+                                                                        timetest2(EVENTLIST, BIN, les, isnegated, previous_t2, iLogitem, traffic, islastsequencer, ...
+                                                                        writeflag, writeindx, jBin, kles, mSeq, offsetLogitem, forbiddenCodeArray, targetLogPointer, targetEventCodeArray, itemTimes, itemCodes);
                                                         end
                                                 end
 
-                                                kSeq = kSeq + 1;
+                                        elseif CB
+                                                [targetLogPointer, isdetectedLES, writeflag, writeindx, offsetLogitem] = ...
+                                                        timetest2(EVENTLIST, BIN, les, isnegated, previous_t2, iLogitem, traffic, islastsequencer, ...
+                                                        writeflag, writeindx, jBin, kles, mSeq, offsetLogitem, forbiddenCodeArray, targetLogPointer, targetEventCodeArray, itemTimes, itemCodes);
 
-                                        elseif itemEnable(targetLogPointer) == -1 || isforbiddenc
-                                                isdetectedLES = 0;
-                                        else
-                                                % ignored event - skip over it
-                                                kSeq = kSeq + 1;
+                                        elseif CC
+                                                [ishomeFlagdetected, flgx] = flagTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer);
+                                                [writeflag, writeindx]     = writeTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer, writeflag, writeindx);
+                                                if ~ishomeFlagdetected && flgx && isnegated
+                                                        isdetectedLES = 1;
+                                                end
+
+                                        else  % Successful detection, no time spec
+                                                [ishomeFlagdetected, ~] = flagTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer);
+                                                [writeflag, writeindx]  = writeTest(BIN, EVENTLIST, les{kles}, mSeq, jBin, targetLogPointer, writeflag, writeindx);
+                                                if isnegated
+                                                        isdetectedLES = 1;
+                                                else
+                                                        if ~ishomeFlagdetected
+                                                                isdetectedLES = 0;
+                                                        end
+                                                end
+                                                if ~islastsequencer && ~isnegated
+                                                        previous_t2 = EVENTLIST.eventinfo(targetLogPointer + traffic(kles)).time;
+                                                end
                                         end
 
-                                        offsetLogitem = offsetLogitem + 1;
+                                        kSeq = kSeq + 1;
 
-                                        if isdetectedLES && ~isignoredc
-                                                capcodeatles{kles, mSeq} = targetLogPointer;
-                                        end
-
-                                end % sequencer loop
-
-                                kles = kles + 1;
-
-                        end % prehome/posthome loop
-
-                        % ----- Bin matched -----
-                        if isdetectedLES
-
-                                % Write flags back to EVENTLIST
-                                if ~isempty(writeindx)
-                                        wrf = num2cell(writeflag);
-                                        [EVENTLIST.eventinfo(writeindx).flag] = wrf{:};
+                                elseif itemEnable(targetLogPointer) == -1 || isforbiddenc
+                                        isdetectedLES = 0;
+                                else
+                                        % ignored event - skip over it
+                                        kSeq = kSeq + 1;
                                 end
 
-                                binOfBins(1, jBin) = binOfBins(1, jBin) + 1;
-                                indxbin = binOfBins(1, jBin);
-                                binrow  = cat(2, binrow, jBin);
+                                offsetLogitem = offsetLogitem + 1;
 
-                                % RT measurement
-                                if hasRT && ~isempty(BIN(jBin).rtname)
-                                        rtpointer    = [capcodeatles{2, BIN(jBin).rtindex}];
-                                        temp_rt_time = [EVENTLIST.eventinfo(rtpointer).time];
-                                        temp_rt_code = [EVENTLIST.eventinfo(rtpointer).code];
-                                        for nLoop = 1:length(temp_rt_time)
-                                                EVENTLIST.bdf(jBin).rt(indxbin, nLoop)         = 1000 * (temp_rt_time(nLoop) - EVENTLIST.eventinfo(iLogitem).time);
-                                                EVENTLIST.bdf(jBin).rtitem(indxbin, nLoop)      = rtpointer(nLoop);
-                                                EVENTLIST.bdf(jBin).rtflag(indxbin, nLoop)      = EVENTLIST.eventinfo(rtpointer(nLoop)).flag;
-                                                EVENTLIST.bdf(jBin).rthomeitem(indxbin, nLoop)  = iLogitem;
-                                                EVENTLIST.bdf(jBin).rthomeflag(indxbin, nLoop)  = EVENTLIST.eventinfo(iLogitem).flag;
-                                                EVENTLIST.bdf(jBin).rthomecode(indxbin, nLoop)  = EVENTLIST.eventinfo(iLogitem).code;
-                                                EVENTLIST.bdf(jBin).rtbini(indxbin, nLoop)      = jBin;
-                                                EVENTLIST.bdf(jBin).rtcode(indxbin, nLoop)      = temp_rt_code(nLoop);
-                                        end
+                                if isdetectedLES && ~isignoredc
+                                        capcodeatles{kles, mSeq} = targetLogPointer;
                                 end
 
-                        end % isdetectedLES
+                        end % sequencer loop
 
-                end % bin loop
+                        kles = kles + 1;
 
-                % Write bini and binlabel for this item
-                if isempty(binrow)
-                        EVENTLIST.eventinfo(iLogitem).bini     = -1;
-                        EVENTLIST.eventinfo(iLogitem).binlabel = '""';
-                else
-                        EVENTLIST.eventinfo(iLogitem).bini = binrow;
-                        auxname = num2str(binrow);
-                        bname   = regexprep(auxname, '\s+', ',', 'ignorecase');
-                        if strcmp(EVENTLIST.eventinfo(iLogitem).codelabel, '""')
-                                binName = ['B' bname '(' num2str(EVENTLIST.eventinfo(iLogitem).code) ')'];
-                        else
-                                binName = ['B' bname '(' EVENTLIST.eventinfo(iLogitem).codelabel ')'];
+                end % prehome/posthome loop
+
+                % ----- Bin matched -----
+                if isdetectedLES
+
+                        % Write flags back to EVENTLIST
+                        if ~isempty(writeindx)
+                                wrf = num2cell(writeflag);
+                                [EVENTLIST.eventinfo(writeindx).flag] = wrf{:};
                         end
-                        EVENTLIST.eventinfo(iLogitem).binlabel = binName;
+
+                        binOfBins(1, jBin) = binOfBins(1, jBin) + 1;
+                        indxbin = binOfBins(1, jBin);
+                        binrow  = cat(2, binrow, jBin);
+
+                        % RT measurement
+                        if hasRT && ~isempty(BIN(jBin).rtname)
+                                rtpointer    = [capcodeatles{2, BIN(jBin).rtindex}];
+                                temp_rt_time = [EVENTLIST.eventinfo(rtpointer).time];
+                                temp_rt_code = [EVENTLIST.eventinfo(rtpointer).code];
+                                for nLoop = 1:length(temp_rt_time)
+                                        EVENTLIST.bdf(jBin).rt(indxbin, nLoop)         = 1000 * (temp_rt_time(nLoop) - EVENTLIST.eventinfo(iLogitem).time);
+                                        EVENTLIST.bdf(jBin).rtitem(indxbin, nLoop)      = rtpointer(nLoop);
+                                        EVENTLIST.bdf(jBin).rtflag(indxbin, nLoop)      = EVENTLIST.eventinfo(rtpointer(nLoop)).flag;
+                                        EVENTLIST.bdf(jBin).rthomeitem(indxbin, nLoop)  = iLogitem;
+                                        EVENTLIST.bdf(jBin).rthomeflag(indxbin, nLoop)  = EVENTLIST.eventinfo(iLogitem).flag;
+                                        EVENTLIST.bdf(jBin).rthomecode(indxbin, nLoop)  = EVENTLIST.eventinfo(iLogitem).code;
+                                        EVENTLIST.bdf(jBin).rtbini(indxbin, nLoop)      = jBin;
+                                        EVENTLIST.bdf(jBin).rtcode(indxbin, nLoop)      = temp_rt_code(nLoop);
+                                end
+                        end
+
+                end % isdetectedLES
+
+        end % bin loop
+
+        % Write bini and binlabel for this item
+        if isempty(binrow)
+                EVENTLIST.eventinfo(iLogitem).bini     = -1;
+                EVENTLIST.eventinfo(iLogitem).binlabel = '""';
+        else
+                EVENTLIST.eventinfo(iLogitem).bini = binrow;
+                auxname = num2str(binrow);
+                bname   = regexprep(auxname, '\s+', ',', 'ignorecase');
+                if strcmp(EVENTLIST.eventinfo(iLogitem).codelabel, '""')
+                        binName = ['B' bname '(' num2str(EVENTLIST.eventinfo(iLogitem).code) ')'];
+                else
+                        binName = ['B' bname '(' EVENTLIST.eventinfo(iLogitem).codelabel ')'];
                 end
+                EVENTLIST.eventinfo(iLogitem).binlabel = binName;
+        end
 
-        end % home-item loop
+end % home-item loop
 
-end % path selection
+% Remaining enable updates, for items after the last home event
+for iItem = changedItems(nextChanged:end)
+        EVENTLIST.eventinfo(iItem).enable = newEnable(iItem);
+end
 
 fprintf('\n');
 tSmartSec = toc(tStart);
@@ -632,7 +546,6 @@ if validateMode
         fprintf([repmat('=', 1, 55) '\n']);
         fprintf('  BINLISTER VALIDATION MODE\n');
         fprintf([repmat('=', 1, 55) '\n']);
-        fprintf('  binlister_smart path : %s\n', ternary(useFastPath, 'FAST', 'SLOW'));
         fprintf('  binlister_smart time : %.3f s\n', tSmartSec);
         fprintf('  Running neobinlister2 for comparison...\n\n');
 
@@ -835,277 +748,6 @@ end
 
 
 % =========================================================================
-%  FAST PATH: Check whether an item belongs to a given bin
-%  (vectorised time-window matching, no flag/RT support)
-%  Adapted from neobinlister2_fast (Christoph Huber-Huber, 2018)
-% =========================================================================
-
-function binok = checkBINfnc(iLogitem, itemCodes, itemTimes, B, itemEnable)
-
-binok = false;
-preok = false;
-postok = false;
-
-% itemEnable==0 means ignored: transparent to sequence matching
-% Build a logical mask of non-ignored items for timed window scanning
-if nargin < 5
-        itemEnable = ones(size(itemCodes));
-end
-notIgnored = (itemEnable ~= 0);  % row vector matching itemCodes/itemTimes orientation
-
-% ----- HOME code check (must match before checking pre/posthome) -----
-isallcode  = any(B.athome(1).eventcode == -7);   % take-all (*)
-isnonecode = any(B.athome(1).eventcode == -13);  % take-nothing (~*)
-
-if isnonecode
-        return  % never matches
-end
-
-if ~isallcode
-        nDesiredCodes  = nnz(B.athome(1).eventsign);
-        ishomedetected = any(B.athome(1).eventcode == itemCodes(iLogitem));
-        if nDesiredCodes == 0
-                ishomedetected = ~ishomedetected;  % all-negated home
-        end
-        if ~ishomedetected
-                return
-        end
-end
-% (take-all falls through: home is always detected)
-
-iLogitemTime = itemTimes(iLogitem);
-ip           = iLogitem - 1;
-prehi        = numel(B.prehome);
-preTimeLimit = -1;  % relative ms: upper bound for prehome events
-
-while ip > 0 && prehi > 0
-
-        if numel(unique(B.prehome(prehi).eventsign)) == 1
-                % All event codes in this sequencer have the same sign
-                thisPreSign = all(B.prehome(prehi).eventsign);
-
-                currentTimeWindowPos = unique(B.prehome(prehi).timecode, 'rows');
-                if size(currentTimeWindowPos, 1) ~= 1
-                        error('''timecode'' not unique across ''eventcodes'' of current ''prehome''');
-                end
-                currentTimeWindowNeg = sort(-1 * currentTimeWindowPos);
-
-                if thisPreSign
-                        currentTimeWindowPresent    = currentTimeWindowNeg;
-                        currentTimeWindowPresent(2) = min([preTimeLimit, currentTimeWindowNeg(2)]);
-                        currentTimeWindow = currentTimeWindowPresent;
-                else
-                        currentTimeWindow = currentTimeWindowNeg;
-                end
-
-                if all(unique(B.prehome(prehi).timecode, 'rows') >= 0)
-                        % Timed sequencer (exclude ignored events)
-                        currentIdx      = (itemTimes - iLogitemTime) >= currentTimeWindow(1) & ...
-                                          (itemTimes - iLogitemTime) <= currentTimeWindow(2) & notIgnored;
-                        currentCodes    = itemCodes(currentIdx);
-
-                        if thisPreSign
-                                matchedIdx = find(currentIdx & ismember(itemCodes, B.prehome(prehi).eventcode));
-                                if ~isempty(matchedIdx)
-                                        [preTimeLimit, relPos] = max(itemTimes(matchedIdx) - iLogitemTime);
-                                        % Anchor ip to the matched event, so a subsequent untimed
-                                        % sequencer checks adjacency to this match, not to home.
-                                        ip = matchedIdx(relPos) - 1;
-                                        prehi = prehi - 1;
-                                else
-                                        return
-                                end
-                        else
-                                if any(ismember(currentCodes, B.prehome(prehi).eventcode))
-                                        return
-                                else
-                                        % A negated match has no specific matched event to anchor to,
-                                        % but still counts as one step in the sequence, so ip still
-                                        % advances (matching neobinlister2's reference behavior).
-                                        ip = ip - 1;
-                                        prehi = prehi - 1;
-                                end
-                        end
-                else
-                        % Untimed sequencer: check event immediately before, skipping ignored events
-                        while ip > 0 && ~notIgnored(ip)
-                                ip = ip - 1;
-                        end
-                        if ip < 1, return; end
-                        if any(ismember(itemCodes(ip), B.prehome(prehi).eventcode))
-                                prehi = prehi - 1;
-                                ip    = ip - 1;
-                        else
-                                return
-                        end
-                end
-
-        else
-                % Mixed-sign sequencer (e.g. {~21;22}): requires time spec.
-                % Currently unreachable (eventsign is always uniform within one
-                % {}); left in place in case mixed-sign support is added later.
-                if size(B.prehome(prehi).timecode, 1) ~= 1
-                        error('''timecode'' not unique across ''eventcodes'' of current ''prehome''');
-                end
-                if ~all(unique(B.prehome(prehi).timecode, 'rows') >= 0)
-                        error('Time specification required when mixing required and prohibited codes in one {}-term');
-                end
-
-                eventProhibitedIdx = B.prehome(prehi).eventsign == 0;
-                eventRequiredIdx   = B.prehome(prehi).eventsign == 1;
-
-                currentTimeWindowPos = unique(double(B.prehome(prehi).timecode), 'rows');
-                currentTimeWindowNeg = sort(-1 * currentTimeWindowPos);
-                currentTimeWindow    = [currentTimeWindowNeg(1), min([preTimeLimit, currentTimeWindowNeg(2)])];
-
-                currentIdx = (itemTimes - iLogitemTime) >= currentTimeWindow(1) & ...
-                             (itemTimes - iLogitemTime) <= currentTimeWindow(2) & notIgnored;
-
-                currentRequiredIdx   = currentIdx & ismember(itemCodes, B.prehome(prehi).eventcode(eventRequiredIdx));
-                currentProhibitedIdx = currentIdx & ismember(itemCodes, B.prehome(prehi).eventcode(eventProhibitedIdx));
-                currentCodesRequired    = itemCodes(currentRequiredIdx);
-                currentCodesProhibited  = itemCodes(currentProhibitedIdx);
-
-                if ~isempty(currentCodesRequired)
-                        currentTimesRequiredRel      = itemTimes(currentRequiredIdx) - iLogitemTime;
-                        currentTimesRequiredRelLimit = max(currentTimesRequiredRel);
-                        if ~isempty(currentCodesProhibited)
-                                currentTimesProhibitedRel = itemTimes(currentProhibitedIdx) - iLogitemTime;
-                                if all(currentTimesProhibitedRel < currentTimesRequiredRelLimit | ...
-                                       currentTimesProhibitedRel > currentTimeWindowNeg(2))
-                                        preTimeLimit = currentTimesRequiredRelLimit;
-                                        prehi = prehi - 1;
-                                else
-                                        return
-                                end
-                        else
-                                preTimeLimit = currentTimesRequiredRelLimit;
-                                prehi = prehi - 1;
-                        end
-                else
-                        return
-                end
-        end
-end
-
-if prehi == 0
-        preok = true;
-end
-
-% ----- posthome -----
-ip           = iLogitem + 1;
-posthi       = 1;
-postTimeLimit = 1;
-
-while ip <= numel(itemCodes) && posthi <= numel(B.posthome)
-
-        if numel(unique(B.posthome(posthi).eventsign)) == 1
-                thisPostSign = all(B.posthome(posthi).eventsign);
-
-                currentTimeWindow = unique(B.posthome(posthi).timecode, 'rows');
-                if size(currentTimeWindow, 1) ~= 1
-                        error('''timecode'' not unique across ''eventcodes'' of current ''posthome''');
-                end
-                if thisPostSign
-                        currentTimeWindow(1) = max([currentTimeWindow(1), postTimeLimit]);
-                end
-
-                if all(unique(B.posthome(posthi).timecode, 'rows') >= 0)
-                        % Timed sequencer (exclude ignored events)
-                        currentIdx      = (itemTimes - iLogitemTime) >= currentTimeWindow(1) & ...
-                                          (itemTimes - iLogitemTime) <= currentTimeWindow(2) & notIgnored;
-                        currentCodes    = itemCodes(currentIdx);
-
-                        if thisPostSign
-                                matchedIdx = find(currentIdx & ismember(itemCodes, B.posthome(posthi).eventcode));
-                                if ~isempty(matchedIdx)
-                                        [postTimeLimit, relPos] = min(itemTimes(matchedIdx) - iLogitemTime);
-                                        % Anchor ip to the matched event, so a subsequent untimed
-                                        % sequencer checks adjacency to this match, not to home.
-                                        ip = matchedIdx(relPos) + 1;
-                                        posthi = posthi + 1;
-                                else
-                                        return
-                                end
-                        else
-                                if any(ismember(currentCodes, B.posthome(posthi).eventcode))
-                                        return
-                                else
-                                        % A negated match has no specific matched event to anchor to,
-                                        % but still counts as one step in the sequence, so ip still
-                                        % advances (matching neobinlister2's reference behavior).
-                                        ip = ip + 1;
-                                        posthi = posthi + 1;
-                                end
-                        end
-                else
-                        % Untimed sequencer: check next event, skipping ignored events
-                        while ip <= numel(itemCodes) && ~notIgnored(ip)
-                                ip = ip + 1;
-                        end
-                        if ip > numel(itemCodes), return; end
-                        if any(ismember(itemCodes(ip), B.posthome(posthi).eventcode))
-                                posthi = posthi + 1;
-                                ip     = ip + 1;
-                        else
-                                return
-                        end
-                end
-
-        else
-                % Mixed-sign posthome sequencer. Currently unreachable: see
-                % note on the prehome mixed-sign branch above.
-                currentTimeWindowOrig = unique(B.posthome(posthi).timecode, 'rows');
-                if size(currentTimeWindowOrig, 1) ~= 1
-                        error('''timecode'' not unique across ''eventcodes'' of current ''posthome''');
-                end
-                if ~all(currentTimeWindowOrig >= 0)
-                        error('Time specification required when mixing required and prohibited codes in one {}-term');
-                end
-
-                currentTimeWindowAdj = [max([currentTimeWindowOrig(1), postTimeLimit]), currentTimeWindowOrig(2)];
-
-                currentIdx = (itemTimes - iLogitemTime) >= currentTimeWindowAdj(1) & ...
-                             (itemTimes - iLogitemTime) <= currentTimeWindowAdj(2) & notIgnored;
-
-                eventProhibitedIdx = B.posthome(posthi).eventsign == 0;
-                eventRequiredIdx   = B.posthome(posthi).eventsign == 1;
-
-                currentRequiredIdx   = currentIdx & ismember(itemCodes, B.posthome(posthi).eventcode(eventRequiredIdx));
-                currentProhibitedIdx = currentIdx & ismember(itemCodes, B.posthome(posthi).eventcode(eventProhibitedIdx));
-                currentCodesRequired    = itemCodes(currentRequiredIdx);
-                currentCodesProhibited  = itemCodes(currentProhibitedIdx);
-
-                if ~isempty(currentCodesRequired)
-                        currentTimesRequiredRel      = itemTimes(currentRequiredIdx) - iLogitemTime;
-                        currentTimesRequiredRelLimit = min(currentTimesRequiredRel);
-                        if ~isempty(currentCodesProhibited)
-                                currentTimesProhibitedRel = itemTimes(currentProhibitedIdx) - iLogitemTime;
-                                if all(currentTimesProhibitedRel < currentTimeWindowOrig(1) | ...
-                                       currentTimesProhibitedRel > currentTimesRequiredRelLimit)
-                                        postTimeLimit = currentTimesRequiredRelLimit;
-                                        posthi = posthi + 1;
-                                else
-                                        return
-                                end
-                        else
-                                postTimeLimit = currentTimesRequiredRelLimit;
-                                posthi = posthi + 1;
-                        end
-                else
-                        return
-                end
-        end
-end
-
-if posthi == numel(B.posthome) + 1
-        postok = true;
-end
-
-binok = preok && postok;
-
-
-% =========================================================================
 %  Flag Test Function  (identical to neobinlister2)
 % =========================================================================
 
@@ -1143,13 +785,13 @@ end
 
 
 % =========================================================================
-%  Time-Range Test 2  (identical to neobinlister2 — used in slow path only)
+%  Time-Range Test 2  (identical to neobinlister2)
 % =========================================================================
 
 function [targetLogPointer, isdetectedLES, writeflag, writeindx, offsetLogitem] = timetest2( ...
         EVENTLIST, BIN, les, isnegated, previous_t2, iLogitem, traffic, islastsequencer, ...
         writeflag, writeindx, jBin, kles, mSeq, offsetLogitem, forbiddenCodeArray, ...
-        targetLogPointer, targetEventCodeArray)
+        targetLogPointer, targetEventCodeArray, itemTimes, itemCodes)
 
 nitem = length(EVENTLIST.eventinfo);
 tempi = BIN(jBin).(les{kles})(mSeq).timecode(1, 1:2);
@@ -1165,11 +807,11 @@ end
 
 % Forbidden code detector within [t0 t2]
 t0      = EVENTLIST.eventinfo(iLogitem).time;
-rfrbddn = find([EVENTLIST.eventinfo.time] >= t0 & [EVENTLIST.eventinfo.time] <= t2);
+rfrbddn = find(itemTimes >= t0 & itemTimes <= t2);
 
-if ~isempty(rfrbddn)
-        codesrangefrbddn = [EVENTLIST.eventinfo(rfrbddn).code];
-        timecodesfrbddn  = [EVENTLIST.eventinfo(rfrbddn).time];
+if ~isempty(rfrbddn) && ~isempty(forbiddenCodeArray)
+        codesrangefrbddn = itemCodes(rfrbddn);
+        timecodesfrbddn  = itemTimes(rfrbddn);
         [tf, rp2]        = ismember_bc2(codesrangefrbddn, forbiddenCodeArray);
         timefrbddn       = timecodesfrbddn(find(rp2, 1));
         isfrbddndetected = nnz(tf) > 0;
@@ -1177,11 +819,11 @@ else
         isfrbddndetected = 0;
 end
 
-targetLogItemArray = find([EVENTLIST.eventinfo.time] >= t1 & [EVENTLIST.eventinfo.time] <= t2);
+targetLogItemArray = find(itemTimes >= t1 & itemTimes <= t2);
 
 if ~isempty(targetLogItemArray)
-        targetLogCodeArray = [EVENTLIST.eventinfo(targetLogItemArray).code];
-        targetLogTimeArray = [EVENTLIST.eventinfo(targetLogItemArray).time];
+        targetLogCodeArray = itemCodes(targetLogItemArray);
+        targetLogTimeArray = itemTimes(targetLogItemArray);
         tf  = ismember(targetLogCodeArray, targetEventCodeArray);
         rcr = find(tf, 1, 'first');
         israngedetected = ~isempty(rcr);
